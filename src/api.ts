@@ -33,7 +33,11 @@ export type Me = {
 };
 export type Model = { id: string; label: string; provider: "cloud" | "local"; vision: boolean; tools: boolean; reasoning: boolean; adminOnly?: boolean };
 export type Conversation = { id: string; title: string; updatedAt: string };
-export type Message = { id?: string; role: "user" | "assistant"; content: string; model?: string | null; thinkMs?: number | null; images?: string[]; tools?: { name: string; query: string }[] };
+/** Live stage of the answer before the first word (queue / reading the document % / thinking). */
+export type LiveStatus = { stage: "prep" | "queue" | "read" | "think" | "start"; ahead?: number; pct?: number; tokens?: number; doc?: { name: string; pages: number | null; more: number } | null };
+export type Message = { id?: string; role: "user" | "assistant"; content: string; model?: string | null; thinkMs?: number | null; images?: string[]; tools?: { name: string; query: string }[]; status?: LiveStatus };
+/** PDF/Word read by the server – `content` is the block to put into the message (same as the web chat). */
+export type UploadedDoc = { id: string; name: string; format: "pdf" | "docx"; pages: number | null; content: string };
 
 // ---------- auth ----------
 export async function login(email: string, password: string): Promise<{ ok: true; user: User } | { ok: false; code?: string; message: string }> {
@@ -102,6 +106,18 @@ export async function getConversation(id: string): Promise<{ title: string; mode
 }
 export async function deleteConversation(id: string): Promise<void> {
   try { await fetch(`${BASE}/api/chat/conversations/${id}`, { method: "DELETE", headers: authHeaders(false) }); } catch { /* ignore */ }
+}
+
+// ---------- documents (PDF / Word) – read on the server (text + OCR), then embedded in the message ----------
+export async function uploadDoc(uri: string, name: string, mime: string): Promise<UploadedDoc> {
+  const fd = new FormData();
+  fd.append("file", { uri, name, type: mime } as unknown as Blob);
+  const h: Record<string, string> = { "User-Agent": "KingAi-iOS" };
+  if (token) h["Authorization"] = `Bearer ${token}`;
+  const r = await fetch(`${BASE}/api/docs/upload`, { method: "POST", headers: h, body: fd });
+  const j = await jsonOrNull(r);
+  if (!r.ok || !j?.content) throw new Error(j?.error ?? `Błąd ${r.status}`);
+  return { id: j.id, name: j.name, format: j.format, pages: j.pages ?? null, content: j.content };
 }
 
 // ---------- speech-to-text (records on-device, transcribed by the self-hosted Whisper via the API) ----------

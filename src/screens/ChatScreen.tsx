@@ -4,7 +4,9 @@ import { Ionicons } from "@expo/vector-icons";
 import { AudioModule, RecordingPresets, setAudioModeAsync, useAudioRecorder } from "expo-audio";
 import * as Speech from "expo-speech";
 import * as ImagePicker from "expo-image-picker";
-import { getConversation, getConversations, getModels, getServers, streamChat, transcribe, type ChatEvent, type Conversation, type Message, type Model, type SshServer } from "../api";
+import * as DocumentPicker from "expo-document-picker";
+import { getConversation, getConversations, getModels, getServers, streamChat, transcribe, uploadDoc, type ChatEvent, type Conversation, type LiveStatus, type Message, type Model, type SshServer, type UploadedDoc } from "../api";
+import { FileChips, RichText, splitAttachments, Thinking } from "./RichMessage";
 import { usePrefs } from "../store";
 import DrawerContent from "./DrawerContent";
 import { type Colors, useTheme } from "../theme";
@@ -43,6 +45,9 @@ export default function ChatScreen() {
   const [speaking, setSpeaking] = useState<number | null>(null);
   const [voiceMode, setVoiceMode] = useState(false);
   const [attachments, setAttachments] = useState<string[]>([]);
+  const [docs, setDocs] = useState<UploadedDoc[]>([]);
+  const [uploading, setUploading] = useState<string | null>(null);
+  const [startedAt, setStartedAt] = useState(Date.now());
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
   const abortRef = useRef<{ abort: () => void } | null>(null);
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
@@ -71,17 +76,20 @@ export default function ChatScreen() {
   const patchLast = (f: (m: Message) => Message) => setMsgs((prev) => { const copy = [...prev]; copy[copy.length - 1] = f(copy[copy.length - 1]); return copy; });
 
   const send = (override?: string) => {
-    const text = (override ?? input).trim();
+    const typed = (override ?? input).trim();
     const imgs = override ? [] : attachments;
-    if ((!text && imgs.length === 0) || busy) return;
+    const files = override ? [] : docs;
+    if ((!typed && imgs.length === 0 && files.length === 0) || busy) return;
+    if (uploading) { Alert.alert("Chwila", "Poczekaj, aż dokument się wczyta."); return; }
+    const text = [typed, ...files.map((d) => d.content)].filter(Boolean).join("\n\n");
     if (imgs.length > 0 && current && current.id !== "auto" && !current.vision) {
       Alert.alert("Model bez obrazów", "Wybrany model nie obsługuje zdjęć. Wybierz model z obsługą obrazów.");
       return;
     }
     const asstIdx = msgs.length + 1;
     setMsgs((m) => [...m, { role: "user", content: text, images: imgs.length ? imgs : undefined }, { role: "assistant", content: "" }]);
-    if (!override) { setInput(""); setAttachments([]); }
-    setBusy(true);
+    if (!override) { setInput(""); setAttachments([]); setDocs([]); }
+    setBusy(true); setStartedAt(Date.now());
     let gotText = false; let acc = "";
     abortRef.current = streamChat({ conversationId: activeId ?? undefined, message: text, model, images: imgs.length ? imgs : undefined, serverId: serverId ?? undefined }, (ev: ChatEvent) => {
       if (ev.type === "meta") {
@@ -93,11 +101,14 @@ export default function ChatScreen() {
       } else if (ev.type === "tool" && typeof ev.name === "string") {
         const q = String((ev as Record<string, unknown>).query ?? "");
         patchLast((m) => ({ ...m, tools: [...(m.tools ?? []), { name: ev.name as string, query: q }] }));
+      } else if (ev.type === "status") {
+        const e = ev as unknown as LiveStatus;
+        patchLast((m) => ({ ...m, status: { stage: e.stage, ahead: e.ahead, pct: e.pct, tokens: e.tokens, doc: e.doc } }));
       } else if (ev.type === "delta" && typeof ev.text === "string") {
         const txt = ev.text;
         const first = !gotText; gotText = true;
         acc = first ? txt.replace(/^\s+/, "") : acc + txt;
-        patchLast((m) => ({ ...m, content: first ? txt.replace(/^\s+/, "") : m.content + txt }));
+        patchLast((m) => ({ ...m, status: undefined, content: first ? txt.replace(/^\s+/, "") : m.content + txt }));
       } else if (ev.type === "done") {
         if (typeof ev.messageId === "string") patchLast((m) => ({ ...m, id: ev.messageId as string }));
         setBusy(false); abortRef.current = null; refreshConvs();
@@ -171,14 +182,38 @@ export default function ChatScreen() {
       setAttachments((a) => (a.length >= 4 ? a : [...a, `data:image/jpeg;base64,${b64}`]));
     } catch { /* cancelled / unavailable */ }
   };
-  const pickImage = () => Alert.alert("Dołącz zdjęcie", undefined, [
+  // PDF / Word: read on the server (text + OCR of scans), then sent together with the message.
+  const addDoc = async () => {
+    try {
+      if (docs.length >= 3) { Alert.alert("Limit", "Najwyżej 3 dokumenty w jednej wiadomości."); return; }
+      const res = await DocumentPicker.getDocumentAsync({ type: ["application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"], copyToCacheDirectory: true, multiple: false });
+      if (res.canceled || !res.assets?.[0]) return;
+      const a = res.assets[0];
+      if (a.size && a.size > 25 * 1024 * 1024) { Alert.alert("Za duży plik", "Maksymalnie 25 MB."); return; }
+      setUploading(a.name);
+      const d = await uploadDoc(a.uri, a.name, a.mimeType ?? (a.name.toLowerCase().endsWith(".docx") ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document" : "application/pdf"));
+      setDocs((x) => [...x, d]);
+    } catch (e) {
+      Alert.alert("Nie udało się wczytać pliku", (e as Error).message || "Spróbuj ponownie.");
+    } finally { setUploading(null); }
+  };
+  const pickImage = () => Alert.alert("Dołącz", undefined, [
     { text: "Aparat", onPress: () => addImage(true) },
-    { text: "Galeria", onPress: () => addImage(false) },
+    { text: "Zdjęcie z galerii", onPress: () => addImage(false) },
+    { text: "Dokument PDF / Word", onPress: () => addDoc() },
     { text: "Anuluj", style: "cancel" },
   ]);
 
-  const toolLabel = (name: string) => name === "run_ssh" ? "serwer" : name === "open_page" ? "otwieram stronę" : "szukam w sieci";
-  const toolIcon = (name: string): keyof typeof Ionicons.glyphMap => name === "run_ssh" ? "terminal-outline" : name === "open_page" ? "globe-outline" : "search";
+  const TOOLS: Record<string, [string, keyof typeof Ionicons.glyphMap]> = {
+    run_ssh: ["serwer", "terminal-outline"], open_page: ["otwieram stronę", "globe-outline"], web_search: ["szukam w sieci", "search"],
+    generate_image: ["tworzę obraz", "image-outline"], edit_image: ["edytuję zdjęcie", "color-wand-outline"],
+    create_document: ["tworzę dokument", "document-text-outline"], edit_pdf: ["edytuję PDF", "create-outline"], read_document: ["czytam dokument", "reader-outline"],
+    cable_schedule: ["zestawienie kabli", "document-text-outline"], schemat_ideowy: ["rysuję schemat", "git-network-outline"],
+    security_lookup: ["baza podatności", "shield-checkmark-outline"], baza_wiedzy: ["baza wiedzy", "library-outline"],
+    obliczenia_elektryczne: ["obliczenia", "calculator-outline"], generate_video: ["tworzę wideo", "film-outline"], make_gif: ["tworzę GIF", "film-outline"],
+  };
+  const toolLabel = (name: string) => TOOLS[name]?.[0] ?? "szukam w sieci";
+  const toolIcon = (name: string): keyof typeof Ionicons.glyphMap => TOOLS[name]?.[1] ?? "search";
 
   return (
     <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined} keyboardVerticalOffset={56}>
@@ -228,7 +263,14 @@ export default function ChatScreen() {
                   {m.images?.length ? (
                     <View style={s.thumbRow}>{m.images.map((src, k) => <Image key={k} source={{ uri: src }} style={s.thumb} />)}</View>
                   ) : null}
-                  {m.content ? <Text style={[s.msgTxt, isUser && s.msgTxtUser]}>{m.content}</Text> : (m.role === "assistant" && !m.tools?.length ? <ActivityIndicator color={c.accent} /> : null)}
+                  {isUser ? (() => {
+                    const { text, files } = splitAttachments(m.content);
+                    return <>{<FileChips files={files} c={c} onUser />}{text ? <Text style={[s.msgTxt, s.msgTxtUser]} selectable>{text}</Text> : null}</>;
+                  })() : m.content ? (
+                    <RichText content={m.content} c={c} style={s.msgTxt} />
+                  ) : busy && i === msgs.length - 1 ? (
+                    <Thinking since={startedAt} status={m.status} c={c} />
+                  ) : null}
                 </View>
                 {m.role === "assistant" && !!m.content && (
                   <Pressable onPress={() => readAloud(i, m.content)} hitSlop={8} style={s.speak}>
@@ -242,6 +284,23 @@ export default function ChatScreen() {
         })}
       </ScrollView>
 
+      {(docs.length > 0 || uploading) && (
+        <View style={s.docRow}>
+          {docs.map((d, i) => (
+            <View key={d.id} style={s.docItem}>
+              <Ionicons name={d.format === "pdf" ? "document-text-outline" : "document-outline"} size={15} color={c.accent} />
+              <Text style={s.docTxt} numberOfLines={1}>{d.name}{d.pages ? ` · ${d.pages} str.` : ""}</Text>
+              <Pressable hitSlop={8} onPress={() => setDocs((x) => x.filter((_, k) => k !== i))}><Ionicons name="close" size={14} color={c.sub} /></Pressable>
+            </View>
+          ))}
+          {uploading && (
+            <View style={s.docItem}>
+              <ActivityIndicator size="small" color={c.accent} />
+              <Text style={s.docTxt} numberOfLines={1}>Czytam {uploading}…</Text>
+            </View>
+          )}
+        </View>
+      )}
       {attachments.length > 0 && (
         <View style={s.attachRow}>
           {attachments.map((src, i) => (
@@ -261,7 +320,7 @@ export default function ChatScreen() {
         {busy ? (
           <Pressable style={[s.sendBtn, { backgroundColor: c.card }]} onPress={stop}><Ionicons name="stop" size={18} color={c.text} /></Pressable>
         ) : (
-          <Pressable style={[s.sendBtn, { opacity: input.trim() || attachments.length ? 1 : 0.4 }]} onPress={() => send()} disabled={!input.trim() && attachments.length === 0}><Ionicons name="arrow-up" size={22} color="#fff" /></Pressable>
+          <Pressable style={[s.sendBtn, { opacity: input.trim() || attachments.length || docs.length ? 1 : 0.4 }]} onPress={() => send()} disabled={!input.trim() && attachments.length === 0 && docs.length === 0}><Ionicons name="arrow-up" size={22} color="#fff" /></Pressable>
         )}
       </View>
 
@@ -391,6 +450,9 @@ const makeStyles = (c: Colors) =>
     thumbRow: { flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 6 },
     thumb: { width: 120, height: 120, borderRadius: 10, backgroundColor: c.border },
     attachRow: { flexDirection: "row", flexWrap: "wrap", gap: 8, paddingHorizontal: 10, paddingTop: 8 },
+    docRow: { flexDirection: "row", flexWrap: "wrap", gap: 8, paddingHorizontal: 10, paddingTop: 8 },
+    docItem: { flexDirection: "row", alignItems: "center", gap: 6, maxWidth: "100%", borderWidth: 1, borderColor: c.border, backgroundColor: c.card, borderRadius: 10, paddingHorizontal: 9, paddingVertical: 6 },
+    docTxt: { color: c.text, fontSize: 13, flexShrink: 1, maxWidth: 230 },
     attachItem: { width: 60, height: 60 },
     attachThumb: { width: 60, height: 60, borderRadius: 8, borderWidth: 1, borderColor: c.border },
     attachX: { position: "absolute", top: -6, right: -6, width: 20, height: 20, borderRadius: 10, backgroundColor: "rgba(0,0,0,0.75)", alignItems: "center", justifyContent: "center" },
