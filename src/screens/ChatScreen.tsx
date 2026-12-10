@@ -1,11 +1,13 @@
 import { type ComponentRef, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Alert, Animated, Easing, FlatList, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, Alert, Animated, AppState, Easing, FlatList, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import * as Notifications from "expo-notifications";
+import { appInBackground, keepAliveStart, keepAliveStop, notifyLocal, preview } from "../background";
 import { Ionicons } from "@expo/vector-icons";
 import { AudioModule, RecordingPresets, setAudioModeAsync, useAudioRecorder } from "expo-audio";
 import * as Speech from "expo-speech";
 import * as ImagePicker from "expo-image-picker";
 import * as DocumentPicker from "expo-document-picker";
-import { getConversation, getConversations, getModels, getServers, streamChat, transcribe, uploadDoc, type ChatEvent, type Conversation, type LiveStatus, type Message, type Model, type SshServer, type UploadedDoc } from "../api";
+import { getConversation, getConversations, getModels, getServers, stopChat, streamChat, transcribe, uploadDoc, type ChatEvent, type Conversation, type LiveStatus, type Message, type Model, type SshServer, type UploadedDoc } from "../api";
 import { FileChips, RichText, splitAttachments, Thinking } from "./RichMessage";
 import { usePrefs } from "../store";
 import DrawerContent from "./DrawerContent";
@@ -48,6 +50,10 @@ export default function ChatScreen() {
   const [docs, setDocs] = useState<UploadedDoc[]>([]);
   const [uploading, setUploading] = useState<string | null>(null);
   const [startedAt, setStartedAt] = useState(Date.now());
+  const convRef = useRef<string | null>(null);      // conversation of the answer in progress
+  const lastEvRef = useRef(0);                      // last stream event – a dead stream after iOS suspension is detected by this
+  const recoverRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const keptAlive = useRef(false);
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
   const abortRef = useRef<{ abort: () => void } | null>(null);
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
@@ -65,15 +71,38 @@ export default function ChatScreen() {
   useEffect(() => { const t = setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 50); return () => clearTimeout(t); }, [msgs]);
 
   const openConv = async (id: string) => {
-    abortRef.current?.abort();
+    abortRef.current?.abort(); stopRecover(); releaseKeepAlive(); convRef.current = id;
     setDrawer(false); setActiveId(id); setMsgs([]); setBusy(false);
     const conv = await getConversation(id);
     if (conv.model && allModels.some((m) => m.id === conv.model)) setModel(conv.model);
     setMsgs(conv.messages);
   };
-  const newChat = () => { abortRef.current?.abort(); setActiveId(null); setMsgs([]); setDrawer(false); };
+  const newChat = () => { abortRef.current?.abort(); stopRecover(); releaseKeepAlive(); convRef.current = null; setActiveId(null); setMsgs([]); setDrawer(false); setBusy(false); };
 
   const patchLast = (f: (m: Message) => Message) => setMsgs((prev) => { const copy = [...prev]; copy[copy.length - 1] = f(copy[copy.length - 1]); return copy; });
+
+  const releaseKeepAlive = () => { if (keptAlive.current) { keptAlive.current = false; keepAliveStop(); } };
+  const stopRecover = () => { if (recoverRef.current) { clearInterval(recoverRef.current); recoverRef.current = null; } };
+
+  /** The stream died (app suspended / network) but the server keeps going: poll the conversation until the answer is saved. */
+  const recover = (convId: string, localCount: number) => {
+    stopRecover();
+    patchLast((m) => ({ ...m, status: { stage: "server" } }));
+    const t0 = Date.now();
+    recoverRef.current = setInterval(async () => {
+      if (Date.now() - t0 > 25 * 60_000) { stopRecover(); setBusy(false); return; }
+      try {
+        const conv = await getConversation(convId);
+        const last = conv.messages[conv.messages.length - 1];
+        if (conv.messages.length >= localCount && last?.role === "assistant" && last.content) {
+          stopRecover();
+          if (convRef.current === convId) { setMsgs(conv.messages); setBusy(false); }
+          refreshConvs();
+          if (appInBackground()) notifyLocal(`✓ ${conv.title || "KingAi"}`, preview(last.content) || "Odpowiedź jest gotowa.", { conversationId: convId });
+        }
+      } catch { /* offline – try again */ }
+    }, 4000);
+  };
 
   const send = (override?: string) => {
     const typed = (override ?? input).trim();
@@ -90,9 +119,16 @@ export default function ChatScreen() {
     setMsgs((m) => [...m, { role: "user", content: text, images: imgs.length ? imgs : undefined }, { role: "assistant", content: "" }]);
     if (!override) { setInput(""); setAttachments([]); setDocs([]); }
     setBusy(true); setStartedAt(Date.now());
-    let gotText = false; let acc = "";
+    stopRecover();
+    convRef.current = activeId; lastEvRef.current = Date.now();
+    const localCount = msgs.length + 2;
+    if (!voiceModeRef.current && !keptAlive.current) { keptAlive.current = true; keepAliveStart(); }
+    let gotText = false; let acc = ""; let title = "KingAi";
     abortRef.current = streamChat({ conversationId: activeId ?? undefined, message: text, model, images: imgs.length ? imgs : undefined, serverId: serverId ?? undefined }, (ev: ChatEvent) => {
+      lastEvRef.current = Date.now();
       if (ev.type === "meta") {
+        if (typeof ev.conversationId === "string") convRef.current = ev.conversationId;
+        if (typeof ev.title === "string") title = ev.title;
         if (!activeId && typeof ev.conversationId === "string") {
           setActiveId(ev.conversationId);
           setConvs((cs) => [{ id: ev.conversationId as string, title: String(ev.title ?? "Rozmowa"), updatedAt: new Date().toISOString() }, ...cs]);
@@ -111,15 +147,50 @@ export default function ChatScreen() {
         patchLast((m) => ({ ...m, status: undefined, content: first ? txt.replace(/^\s+/, "") : m.content + txt }));
       } else if (ev.type === "done") {
         if (typeof ev.messageId === "string") patchLast((m) => ({ ...m, id: ev.messageId as string }));
-        setBusy(false); abortRef.current = null; refreshConvs();
+        setBusy(false); abortRef.current = null; refreshConvs(); releaseKeepAlive();
+        if (appInBackground() && convRef.current) notifyLocal(`✓ ${title}`, preview(acc) || "Odpowiedź jest gotowa.", { conversationId: convRef.current });
         if (voiceModeRef.current && acc.trim()) speakThenListen(acc, asstIdx);
       } else if (ev.type === "error") {
+        abortRef.current = null; releaseKeepAlive();
+        // Connection lost (app suspended, network change) – the server is still finishing the answer: fetch it from there.
+        if (ev.message === "Błąd połączenia." && convRef.current) { recover(convRef.current, localCount); return; }
         patchLast((m) => ({ ...m, content: m.content || String(ev.message ?? "Wystąpił błąd.") }));
-        setBusy(false); abortRef.current = null;
+        setBusy(false);
+        if (appInBackground() && convRef.current) notifyLocal(title, "Nie udało się dokończyć odpowiedzi – otwórz i spróbuj ponownie.", { conversationId: convRef.current });
       }
     });
   };
-  const stop = () => { abortRef.current?.abort(); abortRef.current = null; setBusy(false); };
+  const stop = () => {
+    abortRef.current?.abort(); abortRef.current = null; setBusy(false); stopRecover(); releaseKeepAlive();
+    if (convRef.current) stopChat(convRef.current);
+  };
+
+  // Back in the app: a stream that went silent while suspended is dead – take the answer from the server instead.
+  const busyRef = useRef(false); busyRef.current = busy;
+  const msgsLen = useRef(0); msgsLen.current = msgs.length;
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (st) => {
+      if (st !== "active" || !busyRef.current || recoverRef.current || !convRef.current) return;
+      if (Date.now() - lastEvRef.current > 15_000) {
+        const xhr = abortRef.current; abortRef.current = null; xhr?.abort(); releaseKeepAlive();
+        recover(convRef.current, msgsLen.current);
+      }
+    });
+    return () => { sub.remove(); stopRecover(); };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Tapping a notification ("answer ready") opens that conversation – also when the app was closed.
+  const openRef = useRef<(id: string) => void>(() => {});
+  openRef.current = (id: string) => { if (id !== activeId) openConv(id); };
+  useEffect(() => {
+    const go = (r: Notifications.NotificationResponse | null) => {
+      const id = r?.notification.request.content.data?.conversationId;
+      if (typeof id === "string" && id) openRef.current(id);
+    };
+    Notifications.getLastNotificationResponseAsync().then(go).catch(() => {});
+    const sub = Notifications.addNotificationResponseReceivedListener(go);
+    return () => sub.remove();
+  }, []);
 
   // Voice dictation: record on-device, transcribe via the self-hosted Whisper (Polish), insert into the input.
   const startRec = async () => {

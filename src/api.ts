@@ -34,7 +34,7 @@ export type Me = {
 export type Model = { id: string; label: string; provider: "cloud" | "local"; vision: boolean; tools: boolean; reasoning: boolean; adminOnly?: boolean };
 export type Conversation = { id: string; title: string; updatedAt: string };
 /** Live stage of the answer before the first word (queue / reading the document % / thinking). */
-export type LiveStatus = { stage: "prep" | "queue" | "read" | "think" | "start"; ahead?: number; pct?: number; tokens?: number; doc?: { name: string; pages: number | null; more: number } | null };
+export type LiveStatus = { stage: "prep" | "queue" | "read" | "think" | "start" | "server"; ahead?: number; pct?: number; tokens?: number; doc?: { name: string; pages: number | null; more: number } | null };
 export type Message = { id?: string; role: "user" | "assistant"; content: string; model?: string | null; thinkMs?: number | null; images?: string[]; tools?: { name: string; query: string }[]; status?: LiveStatus };
 /** PDF/Word read by the server – `content` is the block to put into the message (same as the web chat). */
 export type UploadedDoc = { id: string; name: string; format: "pdf" | "docx"; pages: number | null; content: string };
@@ -120,6 +120,11 @@ export async function uploadDoc(uri: string, name: string, mime: string): Promis
   return { id: j.id, name: j.name, format: j.format, pages: j.pages ?? null, content: j.content };
 }
 
+/** Stop button: also ends an answer that the server keeps generating in the background. */
+export async function stopChat(conversationId: string): Promise<void> {
+  try { await fetch(`${BASE}/api/chat/stop`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ conversationId }) }); } catch { /* offline */ }
+}
+
 // ---------- speech-to-text (records on-device, transcribed by the self-hosted Whisper via the API) ----------
 export async function transcribe(audio: string, mime: string, lang = "pl"): Promise<string> {
   const r = await fetch(`${BASE}/api/v1/transcribe`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ audio, mime, lang }) });
@@ -160,6 +165,7 @@ export function streamChat(
   xhr.onprogress = () => flush(false);
   xhr.onload = () => { flush(true); };
   xhr.onerror = () => on({ type: "error", message: "Błąd połączenia." });
-  xhr.send(JSON.stringify(body));
+  // background: the server finishes (and saves) the answer even if iOS suspends the app and the connection drops.
+  xhr.send(JSON.stringify({ ...body, background: true }));
   return { abort: () => { try { xhr.abort(); } catch { /* noop */ } } };
 }

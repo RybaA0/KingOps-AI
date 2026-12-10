@@ -99,6 +99,7 @@ function statusText(st?: LiveStatus): { title: string; detail?: string; pct?: nu
     case "read": return { title: st.doc ? "Czytam dokument" : "Analizuję rozmowę", detail: doc || undefined, pct: st.pct, step: 1 };
     case "think": return { title: "Myślę nad odpowiedzią", detail: doc ? `przeczytany: ${doc}` : undefined, step: 2 };
     case "start": return { title: st.doc ? "Kończę czytanie…" : "Zaraz zacznę pisać…", detail: doc || undefined, pct: 100, step: 3 };
+    case "server": return { title: "AI kończy odpowiedź na serwerze…", detail: "Możesz wyjść z aplikacji – dostaniesz powiadomienie, gdy będzie gotowa.", step: 3 };
     default: return { title: "Myślę…", detail: doc || undefined, step: 0 };
   }
 }
