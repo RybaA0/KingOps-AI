@@ -3,7 +3,7 @@
     "name": "KingAi",
     "slug": "kingai-mobile",
     "scheme": "kingai",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -15,7 +15,7 @@
         "NSCameraUsageDescription": "Aparat służy do robienia zdjęć dołączanych do rozmowy.",
         "NSPhotoLibraryUsageDescription": "Dostęp do galerii pozwala dołączać zdjęcia do rozmowy."
       },
-      "buildNumber": "2"
+      "buildNumber": "3"
     },
     "android": {
       "adaptiveIcon": {

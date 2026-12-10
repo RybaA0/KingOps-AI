@@ -109,15 +109,28 @@ export async function deleteConversation(id: string): Promise<void> {
 }
 
 // ---------- documents (PDF / Word) – read on the server (text + OCR), then embedded in the message ----------
-export async function uploadDoc(uri: string, name: string, mime: string): Promise<UploadedDoc> {
-  const fd = new FormData();
-  fd.append("file", { uri, name, type: mime } as unknown as Blob);
-  const h: Record<string, string> = { "User-Agent": "KingAi-iOS" };
-  if (token) h["Authorization"] = `Bearer ${token}`;
-  const r = await fetch(`${BASE}/api/docs/upload`, { method: "POST", headers: h, body: fd });
-  const j = await jsonOrNull(r);
-  if (!r.ok || !j?.content) throw new Error(j?.error ?? `Błąd ${r.status}`);
-  return { id: j.id, name: j.name, format: j.format, pages: j.pages ?? null, content: j.content };
+export function uploadDoc(uri: string, name: string, mime: string): Promise<UploadedDoc> {
+  // XMLHttpRequest, not fetch: Expo's fetch rejects React Native file parts ({ uri, name, type }) with
+  // "Unsupported FormDataPart implementation"; RN's XHR uploads them natively.
+  return new Promise((resolve, reject) => {
+    const fd = new FormData();
+    fd.append("file", { uri, name, type: mime } as unknown as Blob);
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${BASE}/api/docs/upload`);
+    xhr.setRequestHeader("User-Agent", "KingAi-iOS");
+    if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    xhr.timeout = 180_000;
+    xhr.onload = () => {
+      let j: { id?: string; name?: string; format?: "pdf" | "docx"; pages?: number | null; content?: string; error?: string } | null = null;
+      try { j = JSON.parse(xhr.responseText); } catch { /* not json */ }
+      if (xhr.status >= 200 && xhr.status < 300 && j?.content && j.id) {
+        resolve({ id: j.id, name: j.name ?? name, format: j.format ?? "pdf", pages: j.pages ?? null, content: j.content });
+      } else reject(new Error(j?.error ?? `Błąd ${xhr.status}`));
+    };
+    xhr.onerror = () => reject(new Error("Błąd połączenia."));
+    xhr.ontimeout = () => reject(new Error("Serwer zbyt długo czytał plik."));
+    xhr.send(fd);
+  });
 }
 
 /** Stop button: also ends an answer that the server keeps generating in the background. */
