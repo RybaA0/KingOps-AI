@@ -6,7 +6,7 @@ workflows:
     instance_type: mac_mini_m2
     environment:
       node: 20
-      xcode: latest
+      xcode: 26.2  # 26.3 (Swift 6.2.4) breaks expo-modules-jsi 58.0.x
     scripts:
       - name: Install dependencies
         script: npm ci || npm install

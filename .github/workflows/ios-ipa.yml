@@ -14,10 +14,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Expo SDK 58 / RN 0.88 need Swift 6.2 = Xcode 26 (the runner's default Xcode is older).
-      - uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
+      # Expo SDK 58 / RN 0.88 need Swift 6.2 = Xcode 26 (the runner's default is 16.4), but expo-modules-jsi 58.0.x
+      # does not compile with Xcode 26.3 / Swift 6.2.4 ("sending 'slot' risks causing data races") – use 26.2 → 26.1 → 26.0.
+      - name: Select Xcode 26.2 (or the closest older 26.x)
+        run: |
+          ls -d /Applications/Xcode_26* || true
+          for v in 26.2 26.1.1 26.1 26.0.1 26.0; do
+            if [ -d "/Applications/Xcode_$v.app" ]; then sudo xcode-select -s "/Applications/Xcode_$v.app"; echo "Using Xcode $v"; break; fi
+          done
 
       - name: Show Xcode
         run: xcodebuild -version && swift --version
