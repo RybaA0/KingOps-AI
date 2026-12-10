@@ -24,7 +24,8 @@ export default function Tabs() {
     <NavCtx.Provider value={{ tab, setTab }}>
       <SafeAreaView style={s.safe}>
         <View style={s.body}>
-          {tab === "chat" && <ChatScreen />}
+          {/* the chat stays mounted (only hidden), so going to Models/Konto and back keeps the open conversation */}
+          <View style={{ flex: 1, display: tab === "chat" ? "flex" : "none" }}><ChatScreen /></View>
           {tab === "models" && <ModelsScreen />}
           {tab === "settings" && <SettingsScreen />}
         </View>

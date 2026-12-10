@@ -7,7 +7,7 @@ import { AudioModule, RecordingPresets, setAudioModeAsync, useAudioRecorder } fr
 import * as Speech from "expo-speech";
 import * as ImagePicker from "expo-image-picker";
 import * as DocumentPicker from "expo-document-picker";
-import { getConversation, getConversations, getModels, getServers, stopChat, streamChat, transcribe, uploadDoc, type ChatEvent, type Conversation, type LiveStatus, type Message, type Model, type SshServer, type UploadedDoc } from "../api";
+import { deleteConversation, getConversation, getConversations, getModels, getServers, stopChat, streamChat, transcribe, uploadDoc, type ChatEvent, type Conversation, type LiveStatus, type Message, type Model, type SshServer, type UploadedDoc } from "../api";
 import { FileChips, RichText, splitAttachments, Thinking } from "./RichMessage";
 import { usePrefs } from "../store";
 import DrawerContent from "./DrawerContent";
@@ -76,6 +76,12 @@ export default function ChatScreen() {
     const conv = await getConversation(id);
     if (conv.model && allModels.some((m) => m.id === conv.model)) setModel(conv.model);
     setMsgs(conv.messages);
+  };
+  const removeConv = async (id: string) => {
+    if (id === activeId || id === convRef.current) { if (busy) stop(); newChat(); setDrawer(true); }
+    setConvs((cs) => cs.filter((v) => v.id !== id));
+    await deleteConversation(id);
+    refreshConvs();
   };
   const newChat = () => { abortRef.current?.abort(); stopRecover(); releaseKeepAlive(); convRef.current = null; setActiveId(null); setMsgs([]); setDrawer(false); setBusy(false); };
 
@@ -399,7 +405,7 @@ export default function ChatScreen() {
       <Modal visible={drawer} animationType="slide" transparent onRequestClose={() => setDrawer(false)}>
         <Pressable style={s.backdrop} onPress={() => setDrawer(false)}>
           <Pressable style={s.drawer} onPress={() => {}}>
-            <DrawerContent convs={convs} activeId={activeId} onOpenConv={openConv} onNewChat={newChat} onClose={() => setDrawer(false)} />
+            <DrawerContent convs={convs} activeId={activeId} onOpenConv={openConv} onNewChat={newChat} onClose={() => setDrawer(false)} onDelete={removeConv} />
           </Pressable>
         </Pressable>
       </Modal>

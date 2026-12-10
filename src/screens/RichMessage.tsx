@@ -3,6 +3,7 @@ import { Animated, Easing, Image, Linking, Pressable, StyleSheet, Text, View } f
 import { Ionicons } from "@expo/vector-icons";
 import { type LiveStatus } from "../api";
 import { type Colors } from "../theme";
+import Markdown from "./Markdown";
 
 const BASE = "https://ai.kingops.eu";
 const abs = (u: string) => (u.startsWith("/") ? BASE + u : u);
@@ -33,61 +34,9 @@ export function FileChips({ files, c, onUser }: { files: { name: string; kind: s
   );
 }
 
-type Part = { t: "text"; v: string } | { t: "img"; alt: string; url: string } | { t: "link"; label: string; url: string };
-
-/** Markdown-lite: images ![a](url), links [t](url) and bare URLs; **bold** markers removed. */
-function parse(md: string): Part[] {
-  const out: Part[] = [];
-  const re = /!\[([^\]]*)\]\(([^)\s]+)\)|\[([^\]]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s)]+)/g;
-  let last = 0; let m: RegExpExecArray | null;
-  while ((m = re.exec(md))) {
-    if (m.index > last) out.push({ t: "text", v: md.slice(last, m.index) });
-    if (m[2]) out.push({ t: "img", alt: m[1], url: abs(m[2]) });
-    else if (m[4]) out.push({ t: "link", label: m[3], url: abs(m[4]) });
-    else if (m[5]) out.push({ t: "link", label: m[5], url: m[5] });
-    last = m.index + m[0].length;
-  }
-  if (last < md.length) out.push({ t: "text", v: md.slice(last) });
-  return out;
-}
-
-const linkIcon = (url: string): keyof typeof Ionicons.glyphMap =>
-  /\/api\/docs\//.test(url) || /\.pdf($|\?)/i.test(url) ? "document-text-outline" : /\/api\/video\//.test(url) || /\.(mp4|gif)($|\?)/i.test(url) ? "film-outline" : /\/api\/images\//.test(url) ? "download-outline" : "link-outline";
-
-function AutoImage({ url, onPress }: { url: string; onPress: () => void }) {
-  const [ratio, setRatio] = useState(1);
-  useEffect(() => { Image.getSize(url, (w, h) => h > 0 && setRatio(w / h), () => {}); }, [url]);
-  return (
-    <Pressable onPress={onPress}>
-      <Image source={{ uri: url }} style={{ width: "100%", aspectRatio: ratio, borderRadius: 12, marginVertical: 6, backgroundColor: "rgba(127,127,127,0.12)" }} resizeMode="cover" />
-    </Pressable>
-  );
-}
-
-/** Assistant answer with inline generated images and tappable file/link buttons (PDF, video, downloads open in Safari). */
-export function RichText({ content, c, style }: { content: string; c: Colors; style: object }) {
-  const parts = parse(content.replace(/\*\*(.+?)\*\*/g, "$1"));
-  const open = (u: string) => { Linking.openURL(u).catch(() => {}); };
-  return (
-    <View>
-      {parts.map((p, i) => {
-        if (p.t === "img") return <AutoImage key={i} url={p.url} onPress={() => open(p.url)} />;
-        if (p.t === "link") {
-          const own = p.url.startsWith(BASE + "/api/");
-          if (!own) return <Text key={i} style={[style, { color: c.accent, textDecorationLine: "underline" }]} onPress={() => open(p.url)}>{p.label}</Text>;
-          return (
-            <Pressable key={i} onPress={() => open(p.url)} style={[st.fileBtn, { borderColor: c.border, backgroundColor: c.card }]}>
-              <Ionicons name={linkIcon(p.url)} size={18} color={c.accent} />
-              <Text style={{ color: c.text, fontSize: 14, flexShrink: 1 }} numberOfLines={2}>{p.label}</Text>
-              <Ionicons name="open-outline" size={14} color={c.faint} />
-            </Pressable>
-          );
-        }
-        const v = p.v.replace(/^\n+|\n+$/g, (x) => (x.length > 1 ? "\n" : ""));
-        return v.trim() ? <Text key={i} style={style} selectable>{v.trim()}</Text> : null;
-      })}
-    </View>
-  );
+/** Assistant answer: markdown like the web chat (bold, headings, lists, tables, stats, charts, images, file buttons). */
+export function RichText({ content, c }: { content: string; c: Colors; style?: object }) {
+  return <Markdown text={content} c={c} />;
 }
 
 const stron = (n: number) => (n === 1 ? "1 strona" : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? `${n} strony` : `${n} stron`);

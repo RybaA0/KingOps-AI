@@ -8,13 +8,14 @@ import { addProject, usePrefs } from "../store";
 import { type Colors, useTheme } from "../theme";
 
 export default function DrawerContent({
-  convs, activeId, onOpenConv, onNewChat, onClose,
+  convs, activeId, onOpenConv, onNewChat, onClose, onDelete,
 }: {
   convs: Conversation[];
   activeId: string | null;
   onOpenConv: (id: string) => void;
   onNewChat: () => void;
   onClose: () => void;
+  onDelete: (id: string) => void;
 }) {
   const { c } = useTheme();
   const s = useMemo(() => makeStyles(c), [c]);
@@ -36,6 +37,10 @@ export default function DrawerContent({
     }
   };
   const openSettings = () => { onClose(); setTab("settings"); };
+  const askDelete = (id: string, title: string) => Alert.alert("Usunąć rozmowę?", `„${title}” zniknie z historii na wszystkich urządzeniach.`, [
+    { text: "Anuluj", style: "cancel" },
+    { text: "Usuń", style: "destructive", onPress: () => onDelete(id) },
+  ]);
 
   return (
     <View style={s.wrap}>
@@ -97,9 +102,12 @@ export default function DrawerContent({
         keyExtractor={(v) => v.id}
         ListEmptyComponent={<Text style={s.hint}>{q ? "Brak wyników." : "Brak rozmów."}</Text>}
         renderItem={({ item }) => (
-          <Pressable style={[s.conv, item.id === activeId && { backgroundColor: c.accentSoft }]} onPress={() => onOpenConv(item.id)}>
+          <Pressable style={[s.conv, item.id === activeId && { backgroundColor: c.accentSoft }]} onPress={() => onOpenConv(item.id)} onLongPress={() => askDelete(item.id, item.title)}>
             <Ionicons name="chatbubble-outline" size={15} color={c.faint} />
-            <Text style={s.convTitle} numberOfLines={1}>{item.title}</Text>
+            <Text style={[s.convTitle, { flex: 1 }]} numberOfLines={1}>{item.title}</Text>
+            <Pressable hitSlop={10} onPress={() => askDelete(item.id, item.title)} accessibilityLabel="Usuń rozmowę">
+              <Ionicons name="trash-outline" size={16} color={c.faint} />
+            </Pressable>
           </Pressable>
         )}
       />
