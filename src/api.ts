@@ -35,7 +35,11 @@ export type Model = { id: string; label: string; provider: "cloud" | "local"; vi
 export type Conversation = { id: string; title: string; updatedAt: string };
 /** Live stage of the answer before the first word (queue / reading the document % / thinking). */
 export type LiveStatus = { stage: "prep" | "queue" | "read" | "think" | "start" | "server"; ahead?: number; pct?: number; tokens?: number; doc?: { name: string; pages: number | null; more: number } | null };
-export type Message = { id?: string; role: "user" | "assistant"; content: string; model?: string | null; thinkMs?: number | null; images?: string[]; tools?: { name: string; query: string }[]; status?: LiveStatus };
+export type Message = {
+  id?: string; role: "user" | "assistant"; content: string; model?: string | null; thinkMs?: number | null; images?: string[]; tools?: { name: string; query: string }[]; status?: LiveStatus;
+  /** Local only: "Dokończ" in progress (waiting for the continuation) / the bubble holds an error text, not an answer. */
+  resuming?: boolean; localError?: boolean;
+};
 /** PDF/Word read by the server – `content` is the block to put into the message (same as the web chat). */
 export type UploadedDoc = { id: string; name: string; format: "pdf" | "docx"; pages: number | null; content: string };
 
@@ -145,23 +149,40 @@ export async function transcribe(audio: string, mime: string, lang = "pl"): Prom
   return r.ok && typeof j?.text === "string" ? j.text : "";
 }
 
+// ---------- AI server status (local models on/off) ----------
+export type AiStatus = { online: boolean; message: string | null; since: string; checkedAt: string | null };
+/** Public endpoint: online:false = the server with the local models (Zeus) is off; cloud models still work. null = unknown (no network). */
+export async function getStatus(): Promise<AiStatus | null> {
+  try {
+    const r = await fetch(`${BASE}/api/status`, { headers: { "User-Agent": "KingAi-iOS" } });
+    if (!r.ok) return null;
+    const j = await jsonOrNull(r);
+    return j && typeof j.online === "boolean" ? (j as AiStatus) : null;
+  } catch { return null; }
+}
+export const OFFLINE_CODE = "server_offline";
+/** Note the server appends when an answer hit the time limit (removed again when it is continued). */
+export const TRUNC_RE = /\n*_\(Odpowiedź została ucięta[^)]*\)_\s*$/;
+
 // ---------- streaming chat (NDJSON over XHR — React Native's fetch has no stream reader) ----------
 export type ChatEvent =
-  | { type: "meta"; conversationId: string; title: string; model: string; auto?: boolean; reason?: string }
+  | { type: "meta"; conversationId: string; title: string; model: string; auto?: boolean; reason?: string; resumeOf?: string }
   | { type: "reasoning"; text: string }
   | { type: "delta"; text: string }
-  | { type: "done"; messageId?: string; model?: string; thinkMs?: number }
-  | { type: "error"; message: string; dropped?: boolean }
+  | { type: "done"; messageId?: string; model?: string; thinkMs?: number; truncated?: boolean }
+  | { type: "error"; message: string; dropped?: boolean; resumable?: boolean; partial?: boolean; code?: string; conversationId?: string; title?: string; http?: number }
   | { type: string; [k: string]: unknown };
 
 export function streamChat(
-  body: { conversationId?: string; message: string; model: string; images?: string[]; serverId?: string },
+  body: { conversationId?: string; message: string; model: string; images?: string[]; serverId?: string; resume?: boolean },
   on: (ev: ChatEvent) => void,
 ): { abort: () => void } {
   const xhr = new XMLHttpRequest();
   xhr.open("POST", `${BASE}/api/chat`);
   for (const [k, v] of Object.entries(authHeaders())) xhr.setRequestHeader(k, v);
   let seen = 0; // bytes of responseText already parsed
+  let ended = false; // a done / error event was delivered
+  const emit = (ev: ChatEvent) => { if (ev.type === "done" || ev.type === "error") ended = true; on(ev); };
   const flush = (final: boolean) => {
     const text = xhr.responseText;
     let chunk = text.slice(seen);
@@ -172,12 +193,26 @@ export function streamChat(
     for (const line of take.split("\n")) {
       const s = line.trim();
       if (!s) continue;
-      try { on(JSON.parse(s)); } catch { /* partial / non-json */ }
+      let ev: ChatEvent | null = null;
+      try { ev = JSON.parse(s); } catch { /* partial / non-json */ }
+      if (ev) emit(ev);
     }
   };
-  xhr.onprogress = () => flush(false);
-  xhr.onload = () => { flush(true); };
-  xhr.onerror = () => on({ type: "error", message: "Błąd połączenia." });
+  xhr.onprogress = () => { if (xhr.status < 400) flush(false); };
+  xhr.onload = () => {
+    if (xhr.status >= 400) {
+      // Plain JSON error (limit, offline AI server = 503 server_offline, …) instead of the NDJSON stream.
+      let j: { error?: unknown; code?: string; conversationId?: string; title?: string } | null = null;
+      try { j = JSON.parse(xhr.responseText); } catch { /* not json */ }
+      const msg = typeof j?.error === "string" ? j.error : (j?.error as { message?: string } | undefined)?.message;
+      emit({ type: "error", message: msg || `Błąd ${xhr.status}`, code: j?.code, conversationId: j?.conversationId, title: j?.title, http: xhr.status });
+      return;
+    }
+    flush(true);
+    // The stream ended without done/error (connection cut) – treat it like a dropped connection (the server keeps going).
+    if (!ended) emit({ type: "error", message: "Błąd połączenia." });
+  };
+  xhr.onerror = () => emit({ type: "error", message: "Błąd połączenia." });
   // background: the server finishes (and saves) the answer even if iOS suspends the app and the connection drops.
   xhr.send(JSON.stringify({ ...body, background: true }));
   return { abort: () => { try { xhr.abort(); } catch { /* noop */ } } };

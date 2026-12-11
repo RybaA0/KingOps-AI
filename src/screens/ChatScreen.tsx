@@ -7,7 +7,7 @@ import { AudioModule, RecordingPresets, setAudioModeAsync, useAudioRecorder } fr
 import * as Speech from "expo-speech";
 import * as ImagePicker from "expo-image-picker";
 import * as DocumentPicker from "expo-document-picker";
-import { deleteConversation, getConversation, getConversations, getModels, getServers, stopChat, streamChat, transcribe, uploadDoc, type ChatEvent, type Conversation, type LiveStatus, type Message, type Model, type SshServer, type UploadedDoc } from "../api";
+import { deleteConversation, getConversation, getConversations, getModels, getServers, getStatus, OFFLINE_CODE, stopChat, streamChat, transcribe, TRUNC_RE, uploadDoc, type ChatEvent, type Conversation, type LiveStatus, type Message, type Model, type SshServer, type UploadedDoc } from "../api";
 import { FileChips, RichText, splitAttachments, Thinking } from "./RichMessage";
 import { usePrefs } from "../store";
 import DrawerContent from "./DrawerContent";
@@ -23,6 +23,15 @@ async function uriToBase64(uri: string): Promise<string> {
     r.readAsDataURL(blob);
   });
 }
+
+/** "continue" = a partial answer can be finished ("Dokończ"); "retry" = the last user message has no answer ("Spróbuj ponownie"). */
+type ResumeKind = "continue" | "retry" | null;
+const resumeKindOf = (list: Message[]): ResumeKind => {
+  const last = list[list.length - 1];
+  if (!last) return null;
+  if (last.role === "user") return "retry";
+  return TRUNC_RE.test(last.content) ? "continue" : null;
+};
 
 const AUTO: Model = { id: "auto", label: "Auto (dobiera model)", provider: "cloud", vision: true, tools: true, reasoning: false };
 
@@ -50,10 +59,13 @@ export default function ChatScreen() {
   const [docs, setDocs] = useState<UploadedDoc[]>([]);
   const [uploading, setUploading] = useState<string | null>(null);
   const [startedAt, setStartedAt] = useState(Date.now());
+  const [offline, setOffline] = useState(false);
+  const [resumeKind, setResumeKind] = useState<ResumeKind>(null);
   const convRef = useRef<string | null>(null);      // conversation of the answer in progress
   const lastEvRef = useRef(0);                      // last stream event – a dead stream after iOS suspension is detected by this
   const recoverRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const keptAlive = useRef(false);
+  const baselineRef = useRef<string | undefined>(undefined); // "Dokończ": text of the answer being continued (recover waits for a change)
   const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
   const abortRef = useRef<{ abort: () => void } | null>(null);
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
@@ -70,12 +82,24 @@ export default function ChatScreen() {
   useEffect(() => { getModels().then(setModels).catch(() => {}); getServers().then(setServers).catch(() => {}); refreshConvs(); }, []);
   useEffect(() => { const t = setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 50); return () => clearTimeout(t); }, [msgs]);
 
+  // Is the AI server (local models) up? Poll every 30 s while the app is in the foreground.
+  useEffect(() => {
+    let alive = true;
+    const check = () => { if (AppState.currentState === "active") getStatus().then((st) => { if (alive && st) setOffline(!st.online); }); };
+    check();
+    const timer = setInterval(check, 30_000);
+    const sub = AppState.addEventListener("change", (st) => { if (st === "active") check(); });
+    return () => { alive = false; clearInterval(timer); sub.remove(); };
+  }, []);
+
   const openConv = async (id: string) => {
     abortRef.current?.abort(); stopRecover(); releaseKeepAlive(); convRef.current = id;
-    setDrawer(false); setActiveId(id); setMsgs([]); setBusy(false);
+    setDrawer(false); setActiveId(id); setMsgs([]); setBusy(false); setResumeKind(null);
     const conv = await getConversation(id);
+    if (convRef.current !== id) return; // switched again meanwhile
     if (conv.model && allModels.some((m) => m.id === conv.model)) setModel(conv.model);
     setMsgs(conv.messages);
+    setResumeKind(resumeKindOf(conv.messages));
   };
   const removeConv = async (id: string) => {
     if (id === activeId || id === convRef.current) { if (busy) stop(); newChat(); setDrawer(true); }
@@ -83,7 +107,7 @@ export default function ChatScreen() {
     await deleteConversation(id);
     refreshConvs();
   };
-  const newChat = () => { abortRef.current?.abort(); stopRecover(); releaseKeepAlive(); convRef.current = null; setActiveId(null); setMsgs([]); setDrawer(false); setBusy(false); };
+  const newChat = () => { abortRef.current?.abort(); stopRecover(); releaseKeepAlive(); convRef.current = null; setActiveId(null); setMsgs([]); setDrawer(false); setBusy(false); setResumeKind(null); };
 
   const patchLast = (f: (m: Message) => Message) => setMsgs((prev) => { const copy = [...prev]; copy[copy.length - 1] = f(copy[copy.length - 1]); return copy; });
 
@@ -91,7 +115,7 @@ export default function ChatScreen() {
   const stopRecover = () => { if (recoverRef.current) { clearInterval(recoverRef.current); recoverRef.current = null; } };
 
   /** The stream died (app suspended / network) but the server keeps going: poll the conversation until the answer is saved. */
-  const recover = (convId: string, localCount: number) => {
+  const recover = (convId: string, localCount: number, baseline?: string) => {
     stopRecover();
     patchLast((m) => ({ ...m, status: { stage: "server" } }));
     const t0 = Date.now();
@@ -100,9 +124,10 @@ export default function ChatScreen() {
       try {
         const conv = await getConversation(convId);
         const last = conv.messages[conv.messages.length - 1];
-        if (conv.messages.length >= localCount && last?.role === "assistant" && last.content) {
+        // baseline: "Dokończ" appends to an existing answer – wait until its text has changed.
+        if (conv.messages.length >= localCount && last?.role === "assistant" && last.content && (baseline === undefined || last.content !== baseline)) {
           stopRecover();
-          if (convRef.current === convId) { setMsgs(conv.messages); setBusy(false); }
+          if (convRef.current === convId) { setMsgs(conv.messages); setBusy(false); setResumeKind(resumeKindOf(conv.messages)); }
           refreshConvs();
           if (appInBackground()) notifyLocal(`✓ ${conv.title || "KingAi"}`, preview(last.content) || "Odpowiedź jest gotowa.", { conversationId: convId });
         }
@@ -121,23 +146,68 @@ export default function ChatScreen() {
       Alert.alert("Model bez obrazów", "Wybrany model nie obsługuje zdjęć. Wybierz model z obsługą obrazów.");
       return;
     }
-    const asstIdx = msgs.length + 1;
-    setMsgs((m) => [...m, { role: "user", content: text, images: imgs.length ? imgs : undefined }, { role: "assistant", content: "" }]);
+    // A local error bubble (e.g. after "server off") is not part of the conversation – drop it.
+    const base = msgs[msgs.length - 1]?.localError ? msgs.slice(0, -1) : msgs;
+    const next: Message[] = [...base, { role: "user", content: text, images: imgs.length ? imgs : undefined }, { role: "assistant", content: "" }];
+    setMsgs(next);
     if (!override) { setInput(""); setAttachments([]); setDocs([]); }
-    setBusy(true); setStartedAt(Date.now());
+    run({ conversationId: activeId ?? undefined, message: text, model, images: imgs.length ? imgs : undefined, serverId: serverId ?? undefined }, { append: false, localCount: next.length, asstIdx: next.length - 1 });
+  };
+
+  /** "Dokończ" / "Spróbuj ponownie": the server continues the interrupted answer or answers the last user message again. */
+  const resumeAnswer = () => {
+    if (busy || !activeId) return;
+    const list = msgs[msgs.length - 1]?.localError ? msgs.slice(0, -1) : msgs;
+    const last = list[list.length - 1];
+    const append = last?.role === "assistant" && !!last.content;
+    const next: Message[] = append
+      ? [...list.slice(0, -1), { ...last, content: last.content.replace(TRUNC_RE, "").trimEnd(), resuming: true, status: undefined }]
+      : [...list, { role: "assistant", content: "" }];
+    setMsgs(next);
+    run({ conversationId: activeId, message: "", model, serverId: serverId ?? undefined, resume: true }, { append, baseline: append ? last.content : undefined, localCount: next.length, asstIdx: next.length - 1 });
+  };
+
+  /** Streams one answer into the last assistant bubble (append = continue its existing text). */
+  const run = (
+    body: { conversationId?: string; message: string; model: string; images?: string[]; serverId?: string; resume?: boolean },
+    o: { append: boolean; localCount: number; asstIdx: number; baseline?: string },
+  ) => {
+    const asstIdx = o.asstIdx;
+    let append = o.append;
+    let baseline = o.baseline;
+    baselineRef.current = baseline;
+    setBusy(true); setStartedAt(Date.now()); setResumeKind(null);
     stopRecover();
-    convRef.current = activeId; lastEvRef.current = Date.now();
-    const localCount = msgs.length + 2;
+    convRef.current = body.conversationId ?? null; lastEvRef.current = Date.now();
+    const localCount = o.localCount;
     if (!voiceModeRef.current && !keptAlive.current) { keptAlive.current = true; keepAliveStart(); }
     let gotText = false; let acc = ""; let title = "KingAi";
-    abortRef.current = streamChat({ conversationId: activeId ?? undefined, message: text, model, images: imgs.length ? imgs : undefined, serverId: serverId ?? undefined }, (ev: ChatEvent) => {
+    const adopt = (id: string, t: string) => {
+      convRef.current = id;
+      if (body.conversationId) return;
+      setActiveId(id);
+      setConvs((cs) => (cs.some((x) => x.id === id) ? cs : [{ id, title: t, updatedAt: new Date().toISOString() }, ...cs]));
+    };
+    abortRef.current = streamChat(body, (ev: ChatEvent) => {
       lastEvRef.current = Date.now();
       if (ev.type === "meta") {
-        if (typeof ev.conversationId === "string") convRef.current = ev.conversationId;
         if (typeof ev.title === "string") title = ev.title;
-        if (!activeId && typeof ev.conversationId === "string") {
-          setActiveId(ev.conversationId);
-          setConvs((cs) => [{ id: ev.conversationId as string, title: String(ev.title ?? "Rozmowa"), updatedAt: new Date().toISOString() }, ...cs]);
+        if (typeof ev.conversationId === "string") adopt(ev.conversationId, String(ev.title ?? "Rozmowa"));
+        if (body.resume && typeof ev.resumeOf === "string" && !append) {
+          // The server continues an earlier answer – drop the empty bubble and append to that one.
+          append = true;
+          setMsgs((m) => {
+            let c2 = m;
+            if (c2[c2.length - 1]?.role === "assistant" && !c2[c2.length - 1].content) c2 = c2.slice(0, -1);
+            const p = c2[c2.length - 1];
+            if (p?.role !== "assistant") return [...c2, { role: "assistant", content: "" }];
+            baseline = p.content; baselineRef.current = baseline;
+            return [...c2.slice(0, -1), { ...p, content: p.content.replace(TRUNC_RE, "").trimEnd(), resuming: true }];
+          });
+        } else if (body.resume && !ev.resumeOf && append) {
+          // The server answers the last user message anew – new bubble.
+          append = false; baseline = undefined; baselineRef.current = undefined;
+          setMsgs((m) => [...m.map((x) => (x.resuming ? { ...x, resuming: false } : x)), { role: "assistant", content: "" }]);
         }
         if (typeof ev.model === "string") patchLast((m) => ({ ...m, model: ev.model as string }));
       } else if (ev.type === "tool" && typeof ev.name === "string") {
@@ -146,22 +216,42 @@ export default function ChatScreen() {
       } else if (ev.type === "status") {
         const e = ev as unknown as LiveStatus;
         patchLast((m) => ({ ...m, status: { stage: e.stage, ahead: e.ahead, pct: e.pct, tokens: e.tokens, doc: e.doc } }));
+      } else if (ev.type === "delta" && typeof ev.text === "string" && append) {
+        // Continuation: the server already inserted the joining space – append as is.
+        const txt = ev.text;
+        gotText = true; acc += txt;
+        patchLast((m) => ({ ...m, status: undefined, resuming: false, content: m.content + txt }));
       } else if (ev.type === "delta" && typeof ev.text === "string") {
         const txt = ev.text;
         const first = !gotText; gotText = true;
         acc = first ? txt.replace(/^\s+/, "") : acc + txt;
         patchLast((m) => ({ ...m, status: undefined, content: first ? txt.replace(/^\s+/, "") : m.content + txt }));
       } else if (ev.type === "done") {
-        if (typeof ev.messageId === "string") patchLast((m) => ({ ...m, id: ev.messageId as string }));
+        patchLast((m) => ({ ...m, resuming: false, id: typeof ev.messageId === "string" ? ev.messageId : m.id }));
         setBusy(false); abortRef.current = null; refreshConvs(); releaseKeepAlive();
+        if (ev.truncated) setResumeKind("continue");
         if (appInBackground() && convRef.current) notifyLocal(`✓ ${title}`, preview(acc) || "Odpowiedź jest gotowa.", { conversationId: convRef.current });
         if (voiceModeRef.current && acc.trim()) speakThenListen(acc, asstIdx);
       } else if (ev.type === "error") {
         abortRef.current = null; releaseKeepAlive();
+        if (ev.code === OFFLINE_CODE) {
+          // AI server with the local models is off: the user message is saved – banner + "Spróbuj ponownie".
+          setOffline(true);
+          if (typeof ev.conversationId === "string") adopt(ev.conversationId, String(ev.title ?? "Rozmowa"));
+          setMsgs((m) => {
+            const l = m[m.length - 1];
+            if (l?.role === "assistant" && !l.content) return m.slice(0, -1);
+            return m.map((x) => (x.resuming ? { ...x, resuming: false } : x));
+          });
+          setBusy(false);
+          if (convRef.current) setResumeKind(append ? "continue" : "retry");
+          return;
+        }
         // Connection lost (app suspended, network change) – the server is still finishing the answer: fetch it from there.
-        if (ev.message === "Błąd połączenia." && convRef.current) { recover(convRef.current, localCount); return; }
-        patchLast((m) => ({ ...m, content: m.content || String(ev.message ?? "Wystąpił błąd.") }));
+        if (ev.message === "Błąd połączenia." && convRef.current) { recover(convRef.current, localCount, append ? baseline : undefined); return; }
+        patchLast((m) => ({ ...m, resuming: false, status: undefined, content: m.content || String(ev.message ?? "Wystąpił błąd."), localError: !m.content }));
         setBusy(false);
+        if (ev.resumable && !ev.dropped && convRef.current) setResumeKind(ev.partial || append || gotText ? "continue" : "retry");
         if (appInBackground() && convRef.current) notifyLocal(title, "Nie udało się dokończyć odpowiedzi – otwórz i spróbuj ponownie.", { conversationId: convRef.current });
       }
     });
@@ -179,7 +269,7 @@ export default function ChatScreen() {
       if (st !== "active" || !busyRef.current || recoverRef.current || !convRef.current) return;
       if (Date.now() - lastEvRef.current > 15_000) {
         const xhr = abortRef.current; abortRef.current = null; xhr?.abort(); releaseKeepAlive();
-        recover(convRef.current, msgsLen.current);
+        recover(convRef.current, msgsLen.current, baselineRef.current);
       }
     });
     return () => { sub.remove(); stopRecover(); };
@@ -314,6 +404,16 @@ export default function ChatScreen() {
         </View>
       )}
 
+      {offline && (
+        <View style={s.offlineBar} accessibilityRole="alert">
+          <Ionicons name="cloud-offline-outline" size={18} color={c.amber} style={{ marginTop: 1 }} />
+          <View style={{ flex: 1 }}>
+            <Text style={s.offlineTitle}>Serwer wyłączony - Przepraszamy za niedostępność</Text>
+            <Text style={s.offlineSub}>Modele lokalne (Zeus) chwilowo nie działają – modele w chmurze (Claude) działają normalnie.</Text>
+          </View>
+        </View>
+      )}
+
       <ScrollView ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={{ padding: 14, gap: 12 }} keyboardDismissMode="interactive">
         {msgs.length === 0 && (
           <View style={s.emptyWrap}>
@@ -344,12 +444,15 @@ export default function ChatScreen() {
                     const { text, files } = splitAttachments(m.content);
                     return <>{<FileChips files={files} c={c} onUser />}{text ? <Text style={[s.msgTxt, s.msgTxtUser]} selectable>{text}</Text> : null}</>;
                   })() : m.content ? (
-                    <RichText content={m.content} c={c} style={s.msgTxt} />
+                    <>
+                      <RichText content={m.content} c={c} style={s.msgTxt} />
+                      {m.resuming && busy ? <View style={{ marginTop: 8 }}><Thinking since={startedAt} status={m.status} c={c} /></View> : null}
+                    </>
                   ) : busy && i === msgs.length - 1 ? (
                     <Thinking since={startedAt} status={m.status} c={c} />
                   ) : null}
                 </View>
-                {m.role === "assistant" && !!m.content && (
+                {m.role === "assistant" && !!m.content && !m.localError && (
                   <Pressable onPress={() => readAloud(i, m.content)} hitSlop={8} style={s.speak}>
                     <Ionicons name={speaking === i ? "stop-circle" : "volume-high-outline"} size={15} color={speaking === i ? c.accent : c.faint} />
                     <Text style={{ color: speaking === i ? c.accent : c.faint, fontSize: 13 }}>{speaking === i ? "Zatrzymaj" : "Przeczytaj"}</Text>
@@ -361,6 +464,14 @@ export default function ChatScreen() {
         })}
       </ScrollView>
 
+      {resumeKind && !busy && !!activeId && msgs.length > 0 && (
+        <View style={s.resumeRow}>
+          <Pressable style={s.resumeBtn} onPress={resumeAnswer} accessibilityRole="button">
+            <Ionicons name={resumeKind === "continue" ? "play-outline" : "refresh"} size={16} color={c.accent} />
+            <Text style={s.resumeTxt}>{resumeKind === "continue" ? "Dokończ" : "Spróbuj ponownie"}</Text>
+          </Pressable>
+        </View>
+      )}
       {(docs.length > 0 || uploading) && (
         <View style={s.docRow}>
           {docs.map((d, i) => (
@@ -510,6 +621,12 @@ const makeStyles = (c: Colors) =>
     modelTxt: { color: c.sub, fontSize: 15, flexShrink: 1 },
     serverBar: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 14, paddingVertical: 6, backgroundColor: c.accentSoft },
     serverBarTxt: { color: c.sub, fontSize: 12, flex: 1 },
+    offlineBar: { flexDirection: "row", alignItems: "flex-start", gap: 8, paddingHorizontal: 14, paddingVertical: 8, backgroundColor: c.amber + "22", borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.amber + "55" },
+    offlineTitle: { color: c.text, fontSize: 14, fontWeight: "700" },
+    offlineSub: { color: c.sub, fontSize: 12, marginTop: 2 },
+    resumeRow: { alignItems: "center", paddingTop: 8 },
+    resumeBtn: { flexDirection: "row", alignItems: "center", gap: 6, borderWidth: 1, borderColor: c.accent, backgroundColor: c.accentSoft, borderRadius: 18, paddingHorizontal: 14, paddingVertical: 8 },
+    resumeTxt: { color: c.accent, fontSize: 14, fontWeight: "600" },
     emptyWrap: { alignItems: "center", marginTop: 90, gap: 8 },
     emptyLogo: { fontSize: 30, fontWeight: "800", color: c.text },
     empty: { color: c.faint, textAlign: "center" },
